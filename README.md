@@ -65,6 +65,22 @@ Settings → Online booking also has the studio's website kit: a Book button (co
 button at the link), step-by-step for Wix, Squarespace, WordPress, Instagram, Google and Facebook, and a QR code sign
 to print for the counter.
 
+## The team
+
+Everyone at a live studio signs in as themselves. An owner or manager opens **Settings → Team → Invite someone**,
+picks a role and the person's calendar column, and sends the invite link from their own phone or email. The link works
+for that email only, once, for 14 days; the person picks a password and lands in the studio.
+
+- **Owner / manager**: everything, including prices, services, team, hours, reports and settings (only an owner makes managers).
+- **Front desk**: the whole calendar, every client, checkout for everyone. No reports, prices or settings.
+- **Provider**: the whole calendar and every client, and only their own sales ("Your sales").
+
+Whoever's name is on an appointment hears about it when it's booked (online or at the desk), moved to them, moved,
+cancelled, or when the client checks in: in the app (the bell on the calendar) and, on devices that turn alerts on in
+**Settings → You**, as a phone notification. iPhones and iPads get them from the Home Screen app (Share → Add to Home
+Screen). Phone notifications are sent by the `push` edge function (`supabase/functions/push`), which makes its own
+sending keys on first use and keeps them in the database; nothing to configure by hand.
+
 ### Supabase settings to check once (dashboard → Authentication)
 
 - **URL Configuration**: Site URL `https://www.nwluster.com`; add `https://www.nwluster.com/**` to Redirect URLs.
@@ -100,6 +116,7 @@ src/build.sh, build-pwa.sh   build the artifact fragment / the installable app a
 src/icons.js                 renders the icon PNGs from one vector mark
 src/test/                    Playwright tests: run.js, ws.js (UI), setup.js (links), pwa.js (install), import.js (CSV)
 supabase/migrations/         the database: tables, row-level security, booking functions
+supabase/functions/push/     the edge function that sends booking alerts to phones (Web Push, WebCrypto only)
 supabase/templates/          the account emails (confirm sign-up, reset password), as pasted into Supabase
 supabase/test/               database + end-to-end tests against an in-process Postgres
 vendor/                      supabase-js and the QR code generator, served from our own domain (sources.txt)

@@ -33,7 +33,8 @@ Supabase backend for live businesses. The repo root is served as-is by GitHub Pa
   · `46-import.js` (client import from CSV exports: column matching, dedupe, notes/allergies) · `47-cloud-ui.js` (sign in, password
   reset, go live, booking link, website button kit + QR sign) · `47-handoff.js` (live businesses: texts/emails open in the studio's
   Messages or Mail and are logged as handed off; confirmation, reminder, receipt and form-link wording) · `47-install.js` (setup
-  links, install hint) · `48-reports.js` · `49-settings.js` (incl. team hours/services, CSV exports) · `50-app.js` (boot; saves and
+  links, install hint) · `47-team.js` (roles: `myRole()`, `canManage()`, `myStaffKey()`, `navAllowed()`; Settings → Team logins and
+  invites; joining from `?invite=`; booking alerts: the bell, Settings → You, Web Push subscribe) · `48-reports.js` · `49-settings.js` (incl. team hours/services, CSV exports) · `50-app.js` (boot; saves and
   syncs when the app is backgrounded)
 - `book/intake.js` — `showIfMet()` and `deriveIntake()`, concatenated into the app first and loaded by the booking page: the iPad
   and the client's phone must derive the same caution flags from the same answers.
@@ -42,7 +43,7 @@ Supabase backend for live businesses. The repo root is served as-is by GitHub Pa
 - `privacy.html`, `terms.html` — public pages (the service worker never caches them as the app shell).
 - `welcome/` — the website. A first visit to the root from a plain link lands there: the root `index.html` (its head, written by
   `build-pwa.sh`) redirects unless the link carries one of the app's own parameters (the list in that script: `demo`, `signin`,
-  `studio`, `biz`, auth ones) or a hash, the app is installed, or the device has opened the app before (`luster.ws.index`).
+  `studio`, `biz`, `invite`, `appt`, auth ones) or a hash, the app is installed, or the device has opened the app before (`luster.ws.index`).
   Tracking tags never count (Instagram turns a bio link into `?utm_source=ig&...&fbclid=...`): `utm_*` and `ref` ride along to
   the website and are filed with a demo request (`page`), the rest are dropped. A new root URL parameter goes on that list.
   Setup/pitch links, `?demo` (the website's "Try it yourself"), `?signin` (opens sign-in; `50-app.js`), email links and
@@ -52,6 +53,11 @@ Supabase backend for live businesses. The repo root is served as-is by GitHub Pa
   (sources in `welcome/img/credits.txt`) plus Ian's own, cropped by `ops/site-photos.py` (which drops photo metadata such as GPS).
   Stock photos set the mood only: never put a name, quote or "our studios" caption on one; real customers' photos need their
   written OK. The site says only what Luster does today.
+- `supabase/functions/push/` — the edge function that sends booking alerts to phones: `index.ts` (Deno; claims an alert row once,
+  sends it to each of that person's devices, forgets devices that unsubscribed; makes its VAPID keys on first use and keeps them in
+  `app_settings`) and `webpush.mjs` (RFC 8291 encryption + RFC 8292 VAPID with WebCrypto only, shared with the tests, which check it
+  against RFC 8291's worked example and run `index.ts` under Node). Deployed with the Supabase MCP / `supabase functions deploy push`
+  (JWT check on); the database calls it through pg_net using `app_settings.push_url` / `push_key` (the anon key).
 - `supabase/migrations/` — the database. `supabase/test/` — PGlite harness that imitates Supabase (`harness.mjs`), a stand-in for
   Supabase's HTTP API (`server.mjs`: PostgREST tables + RPC, password auth), fixtures, and the suites above.
 - `config.js` — public Supabase URL + anon key (safe to publish; RLS decides what the key can do). `vendor/` — supabase-js UMD build
@@ -86,12 +92,26 @@ Supabase backend for live businesses. The repo root is served as-is by GitHub Pa
   ADDS caution flags (never removes them) and merges the health file. Devices notice via `health_index(p_business, p_since)`.
 - A live business never simulates: no pretend texts, confirmations, card reader, card on file, membership charges or deposits.
   Anything that would "send" goes through `outgoing()` in `47-handoff.js`. Keep it that way when adding features.
+- Team logins (`members`: owner, manager, front_desk, provider, plus `staff_id` = the login's calendar column). Invites
+  (`create_invite` → a `?invite=<token>` link, sent by handoff; `invite_info` for the join screen; `accept_invite` checks the
+  signed-in email matches) and `team()` / `set_member()` / `remove_member()`; only owners make managers, nobody makes owners.
+  Prices, services, staff and hours were already owner/manager-only in the database. Workers see the whole calendar and every
+  client; providers see only their own sales (`periodStats(start, end, sid)`, checkout's "Closed today"); memberships, reports
+  and settings (except Settings → You) are hidden from workers in the app (`navAllowed()`); sales rows are still readable by
+  any member through the API. The app learns its role and column on every sync (`Cloud.pullMine`, `L.role`, `L.myStaff`;
+  a missing role means a pre-team owner device = owner).
+- Alerts: the `appointments_notify` trigger writes a `notifications` row for whoever is linked to the appointment's column
+  (booked incl. online, moved onto them, moved, cancelled, checked in), never for their own changes, blocked time, imports or
+  the past; text is lock-screen safe (first name + last initial, services, time; nothing about health). The app pulls them
+  each sync (`L.alerts`, the bell, toasts); a new row with push subscriptions behind it is posted to the `push` function by
+  pg_net. Push subscriptions only accept Apple/Google/Mozilla/Microsoft push hosts.
 
 ## Conventions
 
 - Migrations: the first four in `supabase/migrations/` were applied to production (project `rndipfzcdirenvarddws`, US East) on
   2026-10-26 by pasting them into the SQL editor; `20261027000005_gift_cards.sql` goes in with the gift card release (its SQL file
-  runs the migration before queuing the release), and `20261027000006_demo_requests.sql` with the website release. Never edit an
+  runs the migration before queuing the release), `20261027000006_demo_requests.sql` with the website release, and
+  `20261101000007_team.sql` with the team release (its SQL file also stores `push_url` / `push_key` in `app_settings`). Never edit an
   applied migration; add a new file. A release whose app needs a new migration ships both in one SQL file, migration first.
 - Releases: build on the tag of the last deployed release (`live-*`), pack with `ops/make-release.sh`, and deliver it as an INSERT into
   `releases` (pasted into the SQL editor; this sandbox can't reach supabase.co). The workflow reports the result back on the row.

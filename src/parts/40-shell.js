@@ -16,6 +16,7 @@ const MOBILE_TABS = ['calendar', 'clients', 'checkout', 'messages'];
 const App = {
   lastRenderMs: 0,
   go(view, patch = {}) {
+    if (!navAllowed(view)) view = 'calendar';   // a page this person's role doesn't show
     Object.assign(S.ui, patch); S.ui.view = view;
     try { if (location.hash.slice(1) !== view) history.replaceState(null, '', '#' + view); } catch (e) {}
     this.render();
@@ -39,7 +40,7 @@ function renderRail() {
   $('#rail').innerHTML = `
     <button class="brand" data-act="workspaces" title="Switch business"><div class="brand-mark">${esc(b.name[0] || 'L')}</div><div class="grow" style="min-width:0"><div class="brand-name ellipsis">${esc(b.name)}</div><div class="brand-sub">${esc(tpl().label)}</div></div><span class="sw">${I.more}</span></button>
     <button class="search" data-act="palette" style="margin:0 2px 12px"><span style="display:contents">${I.search}</span><span class="muted" style="flex:1;text-align:left;font-size:13px">Search…</span><kbd>⌘K</kbd></button>
-    <div class="nav">${NAV.map((n) => `<button class="nav-item ${S.ui.view === n.id ? 'on' : ''}" data-act="go" data-view="${n.id}">${I[n.icon]}<span>${n.label}</span>${counts[n.id] ? `<span class="count">${counts[n.id]}</span>` : ''}</button>`).join('')}</div>
+    <div class="nav">${NAV.filter((n) => navAllowed(n.id)).map((n) => `<button class="nav-item ${S.ui.view === n.id ? 'on' : ''}" data-act="go" data-view="${n.id}">${I[n.icon]}<span>${n.id === 'reports' && !canManage() ? 'Your sales' : n.label}</span>${counts[n.id] ? `<span class="count">${counts[n.id]}</span>` : ''}</button>`).join('')}</div>
     <div class="rail-foot">
       <span class="perf"><span class="perf-dot"></span>Rendered in <b id="perf-ms" class="num">${Math.max(1, Math.round(App.lastRenderMs))} ms</b></span>
       ${isLive() ? `${cloudStatusHtml()}<span>${esc(st().business.name)} · ${st().clients.length} clients · ${st().appointments.length} appointments</span>` : `<span>All data on this device. No spinners.</span>
@@ -51,15 +52,18 @@ function renderTabbar() {
   const more = !MOBILE_TABS.includes(S.ui.view);
   $('#tabbar').innerHTML = MOBILE_TABS.map((id) => { const n = NAV.find((x) => x.id === id); return `<button class="${S.ui.view === id ? 'on' : ''}" data-act="go" data-view="${id}">${I[n.icon]}<span>${n.label.replace('Online ', '')}</span>${counts[id] ? `<span class="sr-only">${counts[id]} open</span>` : ''}</button>`; }).join('') + `<button class="${more ? 'on' : ''}" data-act="more">${I.more}<span>More</span></button>`;
 }
+// the studio's name sits over the title on a phone, where the rail (and its name) is hidden
+function topbarHtml(v) { return `<div class="col" style="gap:1px;min-width:0"><button class="biz-line ellipsis" data-act="workspaces">${esc(st().business.name)}</button><h1>${v.title()}</h1>${v.sub ? `<div class="sub">${v.sub()}</div>` : ''}</div><div class="topbar-right">${v.actions ? v.actions() : ''}</div>`; }
+function renderTopbar() { const v = Views[S.ui.view] || Views.calendar; const top = $('#topbar'); if (top) top.innerHTML = topbarHtml(v); }
 function renderMain() {
   const v = Views[S.ui.view] || Views.calendar;
-  const top = $('#topbar'); const content = $('#content');
-  top.innerHTML = `<div class="col" style="gap:1px"><h1>${v.title()}</h1>${v.sub ? `<div class="sub">${v.sub()}</div>` : ''}</div><div class="topbar-right">${v.actions ? v.actions() : ''}</div>`;
+  const content = $('#content');
+  renderTopbar();
   content.className = 'content' + (v.flush ? ' flush' : '');
   content.innerHTML = v.render();
   if (v.mount) v.mount(content);
 }
-function rerenderContent() { const v = Views[S.ui.view]; const c = $('#content'); const scroll = c.scrollTop; c.innerHTML = v.render(); if (v.mount) v.mount(c); c.scrollTop = scroll; const top = $('#topbar'); top.innerHTML = `<div class="col" style="gap:1px"><h1>${v.title()}</h1>${v.sub ? `<div class="sub">${v.sub()}</div>` : ''}</div><div class="topbar-right">${v.actions ? v.actions() : ''}</div>`; renderRail(); renderTabbar(); }
+function rerenderContent() { const v = Views[S.ui.view]; const c = $('#content'); const scroll = c.scrollTop; c.innerHTML = v.render(); if (v.mount) v.mount(c); c.scrollTop = scroll; renderTopbar(); renderRail(); renderTabbar(); }
 
 /* ---- drawer ---- */
 function openDrawer(kind, props = {}) { S.ui.drawer = { kind, ...props }; renderDrawer(); }
@@ -105,9 +109,9 @@ function paletteResults(q) {
   ];
   const clients = s ? searchClients(s, 7) : st().clients.filter((c) => apptsOn(todayStr()).some((a) => a.clientId === c.id)).slice(0, 5);
   if (clients.length) out.push({ group: s ? 'Clients' : 'On the books today', items: clients.map((c) => ({ label: fullName(c), hint: fmtPhone(c.phone), act: 'open-client', attrs: `data-id="${c.id}"`, avatar: c })) });
-  const acts = actions.filter((a) => !s || a.label.toLowerCase().includes(s));
+  const acts = actions.filter((a) => (!s || a.label.toLowerCase().includes(s)) && (!/data-view="(\w+)"/.test(a.attrs || '') || navAllowed(a.attrs.match(/data-view="(\w+)"/)[1])) && (canManage() || !['import-open', 'new-business', 'reset-demo-ask'].includes(a.act)));
   if (acts.length) out.push({ group: 'Actions', items: acts });
-  const views = NAV.filter((n) => s && n.label.toLowerCase().includes(s)).map((n) => ({ label: `Go to ${n.label}`, act: 'go', attrs: `data-view="${n.id}"`, icon: n.icon }));
+  const views = NAV.filter((n) => s && navAllowed(n.id) && n.label.toLowerCase().includes(s)).map((n) => ({ label: `Go to ${n.label}`, act: 'go', attrs: `data-view="${n.id}"`, icon: n.icon }));
   if (views.length) out.push({ group: 'Pages', items: views });
   return out;
 }
@@ -142,12 +146,12 @@ Object.assign(Actions, {
 });
 
 /* ---- more sheet (phone) ---- */
-Modals.more = () => ({ title: 'More', body: `<div class="list">${NAV.filter((n) => !MOBILE_TABS.includes(n.id)).map((n) => `<button class="list-row click" data-act="go" data-view="${n.id}" style="border:0;background:transparent;text-align:left;width:100%">${I[n.icon]}<span class="strong">${n.label}</span></button>`).join('')}</div>` });
+Modals.more = () => ({ title: 'More', body: `<div class="list">${NAV.filter((n) => !MOBILE_TABS.includes(n.id) && navAllowed(n.id)).map((n) => `<button class="list-row click" data-act="go" data-view="${n.id}" style="border:0;background:transparent;text-align:left;width:100%">${I[n.icon]}<span class="strong">${n.id === 'reports' && !canManage() ? 'Your sales' : n.label}</span></button>`).join('')}</div>` });
 
 /* ---- action dispatch ---- */
 function runAction(el, ev) { const act = el.dataset.act; const fn = Actions[act]; if (fn) fn(el, ev); }
 Object.assign(Actions, {
-  go: (el) => { closeModal(); closePalette(); App.go(el.dataset.view); },
+  go: (el) => { closeModal(); closePalette(); if (el.dataset.tab) S.ui.settingsTab = el.dataset.tab; App.go(el.dataset.view); },
   more: () => openModal('more'),
   palette: () => openPalette(),
   'palette-scrim': (el, ev) => { if (ev.target === el) closePalette(); },

@@ -604,4 +604,13 @@ img, svg, canvas { max-width: 100%; }
   *, *::before, *::after { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; }
 }
 @media print { .rail, .tabbar, .drawer { display: none; } }
+/* team logins and alerts */
+.biz-line { display: none; border: 0; background: none; padding: 0; font: 600 11.5px/1.2 var(--font-ui); letter-spacing: .04em; text-transform: uppercase; color: var(--accent-strong); text-align: left; cursor: pointer; max-width: 60vw; }
+@media (max-width: 860px) { .biz-line { display: block; } }
+.btn.bell { position: relative; }
+.bell-dot { position: absolute; top: -4px; right: -4px; min-width: 17px; height: 17px; padding: 0 4px; border-radius: 999px; background: var(--bad); color: #fff; font-size: 10.5px; font-weight: 700; line-height: 17px; text-align: center; box-shadow: 0 0 0 2px var(--surface); }
+.alert-ic { flex: none; width: 30px; height: 30px; border-radius: 9px; display: grid; place-items: center; background: var(--accent-soft); color: var(--accent-strong); }
+.alert-ic.cancelled { background: var(--bad-soft); color: var(--bad-ink); }
+.alert-ic.arrived { background: var(--good-soft); color: var(--good-ink); }
+.alert-ic .ic { width: 16px; height: 16px; }
 </style>

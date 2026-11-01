@@ -12,12 +12,19 @@ function gridRange(date, staffList) {
 function calStaffColumns() {
   const all = bookableStaff(); const date = S.ui.date;
   if (S.ui.calStaff !== 'all') return all.filter((s) => s.id === S.ui.calStaff);
-  if (isMobile()) { const w = all.find((s) => s.days[dow(date)]) || all[0]; return [w]; }
+  if (isMobile()) {   // one column on a phone: yours if you take appointments, else whoever works today
+    const me = myStaffKey(); const w = (me && all.find((s) => s.id === me)) || all.find((s) => s.days[dow(date)]) || all[0];
+    return w ? [w] : [];   // a business just opened on this phone has no team until the first sync lands
+  }
   const working = all.filter((s) => s.days[dow(date)] || apptsOn(date, s.id).length);
   return working.length ? working : all;
 }
 function daySummary(date) {
   const appts = apptsOn(date).filter((a) => a.status !== 'noshow');
+  if (!canManage()) {   // workers see their own book's money, never the studio's
+    const me = myStaffKey(); const mine = me ? appts.filter((a) => a.staffId === me) : [];
+    return me ? `${mine.length} of ${appts.length} appointments are yours · ${money(sum(mine, (a) => sum(a.items, (i) => i.price)), { whole: true })} on your book` : `${appts.length} appointments`;
+  }
   const booked = sum(appts, (a) => sum(a.items, (i) => i.price));
   const open = bookableStaff().filter((s) => s.days[dow(date)]).reduce((n, s) => n + freeSlots(s.id, date, 60, 30).length, 0);
   return `${appts.length} appointments · ${money(booked, { whole: true })} on the books · ${open} open hour slots`;
@@ -95,7 +102,7 @@ Views.calendar = {
     return `<div class="seg"><button class="btn ${S.ui.calMode === 'day' ? 'on' : ''}" data-act="cal-mode" data-mode="day">Day</button><button class="btn hide-mobile ${S.ui.calMode === 'week' ? 'on' : ''}" data-act="cal-mode" data-mode="week">Week</button><button class="btn ${S.ui.calMode === 'agenda' ? 'on' : ''}" data-act="cal-mode" data-mode="agenda">List</button></div>
       <div class="row" style="gap:4px"><button class="btn icon" data-act="cal-prev" aria-label="Previous">${I.left}</button><button class="btn hide-mobile" data-act="cal-today">Today</button><button class="btn icon" data-act="cal-next" aria-label="Next">${I.right}</button></div>
       <input type="date" class="input hide-mobile" style="width:auto" value="${S.ui.date}" data-on-change="cal-date" id="cal-date-input">
-      <button class="btn primary" data-act="new-appt">${I.plus}<span class="hide-mobile">New appointment</span></button>`;
+      ${alertsBell()}<button class="btn primary" data-act="new-appt">${I.plus}<span class="hide-mobile">New appointment</span></button>`;
   },
   flush: true,
   render() {

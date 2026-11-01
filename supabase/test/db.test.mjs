@@ -3,7 +3,7 @@
 //   cd supabase/test && npm i && node db.test.mjs
 import assert from 'node:assert/strict';
 import { freshDb, as } from './harness.mjs';
-let fails = 0; const t = async (name, fn) => { try { await fn(); console.log('ok   ', name); } catch (e) { fails++; console.log('FAIL ', name, '-', e.message.split('\n')[0]); } };
+let fails = 0; const t = async (name, fn) => { try { await fn(); console.log('ok   ', name); } catch (e) { fails++; console.log('FAIL ', name, '-', process.env.LUSTER_TEST_VERBOSE ? e.stack : e.message.split('\n')[0]); } };
 
 const one = async (db, who, sql, params) => (await as(db, who, sql, params)).rows[0];
 const j = async (db, who, sql, params) => Object.values(await one(db, who, sql, params))[0];
@@ -416,6 +416,224 @@ await t('devices report problems for support; capped per person; owners read the
   assert.equal((await one(db, 'postgres', `select business_id from app_events where message = 'mine?'`)).business_id, null);
   for (let i = 0; i < 70; i++) await as(db, U.other, `select public.log_app_event(null, 'error', 'spam')`);
   assert.equal((await one(db, 'postgres', `select count(*)::int n from app_events where user_id = $1`, [U.other])).n, 60);
+});
+
+// ----------------------------------------------------------------- team logins and booking alerts
+const T = { prov: '44444444-4444-4444-8444-444444444444', mgr: '55555555-5555-4555-8555-555555555555', stranger: '66666666-6666-4666-8666-666666666666' };
+await db.exec(`insert into auth.users (id, email) values ('${T.prov}', 'bri@example.com'), ('${T.mgr}', 'max@example.com'), ('${T.stranger}', 'someone@example.com')`);
+let briInvite, mgrInvite;
+await t('the owner invites a provider to her own calendar column and a manager; the link says where it leads, nothing more', async () => {
+  briInvite = await j(db, U.owner, `select public.create_invite($1, ' Bri@Example.com ', 'provider', $2)`, [biz, S.bri]);
+  mgrInvite = await j(db, U.owner, `select public.create_invite($1, 'max@example.com', 'manager')`, [biz]);
+  const info = await j(db, 'anon', `select public.invite_info($1)`, [briInvite]);
+  assert.deepEqual(info, { business: 'Simply Facials Test', role: 'provider', email: 'bri@example.com', staff: 'Brianna T', status: 'open' });
+  assert.equal(await j(db, 'anon', `select public.invite_info('00000000-0000-4000-8000-000000000000')`), null);
+  await assert.rejects(as(db, U.owner, `select public.create_invite($1, 'not-an-email', 'provider')`, [biz]), /doesn't look right/);
+  await assert.rejects(as(db, U.owner, `select public.create_invite($1, 'x@example.com', 'owner')`, [biz]), /not allowed/);
+});
+await t('only owners and managers hand out logins, managers never make managers, and nobody reads invites from outside', async () => {
+  await assert.rejects(as(db, U.desk, `select public.create_invite($1, 'z@example.com', 'provider')`, [biz]), /not allowed/);
+  await assert.rejects(as(db, U.other, `select public.create_invite($1, 'z@example.com', 'provider')`, [biz]), /not allowed/);
+  await assert.rejects(as(db, 'anon', `select public.create_invite($1, 'z@example.com', 'provider')`, [biz]), /permission denied|not allowed/);
+  assert.equal((await one(db, U.desk, `select count(*)::int n from invites`)).n, 0);
+  assert.equal((await one(db, U.other, `select count(*)::int n from invites`)).n, 0);
+  assert.equal((await one(db, U.owner, `select count(*)::int n from invites`)).n, 2);
+  await assert.rejects(as(db, U.desk, `insert into invites (business_id, email, role) values ($1, 'z@example.com', 'manager')`, [biz]), /permission denied/);
+});
+await t('an invite works only for the email it was sent to, and only once', async () => {
+  await assert.rejects(as(db, T.stranger, `select public.accept_invite($1)`, [briInvite]), /This invite is for bri@example.com/);
+  await assert.rejects(as(db, 'anon', `select public.accept_invite($1)`, [briInvite]), /permission denied|sign in first/);
+  const r = await j(db, T.prov, `select public.accept_invite($1)`, [briInvite]);
+  assert.equal(r.id, biz); assert.equal(r.role, 'provider'); assert.equal(r.slug, 'simply-test');
+  const m = await one(db, T.prov, `select role, staff_id from members where business_id = $1 and user_id = $2`, [biz, T.prov]);
+  assert.deepEqual(m, { role: 'provider', staff_id: S.bri });
+  assert.equal((await j(db, T.prov, `select public.accept_invite($1)`, [briInvite])).role, 'provider');   // tapping the link again is harmless
+  assert.equal((await j(db, 'anon', `select public.invite_info($1)`, [briInvite])).status, 'accepted');
+  await assert.rejects(as(db, U.owner, `select public.create_invite($1, 'bri@example.com', 'provider')`, [biz]), /already signs in here/);
+  await assert.rejects(as(db, U.owner, `select public.create_invite($1, 'new@example.com', 'provider', $2)`, [biz, S.bri]), /already signs in as that team member/);
+});
+await t('a cancelled or expired invite stops working', async () => {
+  const tok = await j(db, U.owner, `select public.create_invite($1, 'someone@example.com', 'front_desk')`, [biz]);
+  const id = (await one(db, U.owner, `select id from invites where token = $1`, [tok])).id;
+  await as(db, U.owner, `select public.revoke_invite($1)`, [id]);
+  await assert.rejects(as(db, T.stranger, `select public.accept_invite($1)`, [tok]), /cancelled/);
+  const tok2 = await j(db, U.owner, `select public.create_invite($1, 'someone@example.com', 'front_desk')`, [biz]);
+  await db.exec(`update invites set expires_at = now() - interval '1 minute' where token = '${tok2}'`);
+  await assert.rejects(as(db, T.stranger, `select public.accept_invite($1)`, [tok2]), /expired/);
+  assert.equal((await one(db, T.stranger, `select count(*)::int n from members where user_id = $1`, [T.stranger])).n, 0);
+});
+await t('the manager joins; owners and managers see the whole team, everyone else only themselves', async () => {
+  assert.equal((await j(db, T.mgr, `select public.accept_invite($1)`, [mgrInvite])).role, 'manager');
+  const team = (await as(db, T.mgr, `select email, role, staff_id from public.team($1)`, [biz])).rows;
+  assert.deepEqual(team.map((x) => x.role).sort(), ['front_desk', 'manager', 'owner', 'provider']);
+  assert.ok(team.some((x) => x.email === 'bri@example.com' && x.staff_id === S.bri));
+  assert.equal((await as(db, T.prov, `select * from public.team($1)`, [biz])).rows.length, 0);
+  assert.equal((await one(db, T.mgr, `select count(*)::int n from members where business_id = $1`, [biz])).n, 4);
+  assert.equal((await one(db, T.prov, `select count(*)::int n from members where business_id = $1`, [biz])).n, 1);
+});
+await t('managers change prices, but cannot touch the owner, other managers, or make managers; workers cannot change prices', async () => {
+  await as(db, T.mgr, `update services set price_cents = 9900 where id = $1`, [V.sig]);
+  assert.equal((await one(db, U.owner, `select price_cents from services where id = $1`, [V.sig])).price_cents, 9900);
+  const r = await as(db, T.prov, `update services set price_cents = 1 where id = $1 returning id`, [V.sig]); assert.equal(r.rows.length, 0);
+  const s = await as(db, T.prov, `update staff set name = 'Hacked' where id = $1 returning id`, [S.dani]); assert.equal(s.rows.length, 0);
+  await assert.rejects(as(db, T.mgr, `select public.set_member($1, $2, 'provider', null)`, [biz, U.owner]), /not allowed/);
+  await assert.rejects(as(db, T.mgr, `select public.remove_member($1, $2)`, [biz, U.owner]), /not allowed/);
+  await assert.rejects(as(db, T.mgr, `select public.set_member($1, $2, 'manager', $3)`, [biz, T.prov, S.bri]), /not allowed/);
+  await assert.rejects(as(db, T.prov, `select public.set_member($1, $2, 'provider', $3)`, [biz, T.prov, S.dani]), /not allowed/);
+  await as(db, T.mgr, `select public.set_member($1, $2, 'front_desk', null)`, [biz, U.desk]);   // fine: front desk stays front desk
+});
+await t('the owner links her own login to her calendar column, and stays the owner', async () => {
+  await as(db, U.owner, `select public.set_member($1, $2, 'owner', $3)`, [biz, U.owner, S.dani]);
+  assert.deepEqual(await one(db, U.owner, `select role, staff_id from members where business_id = $1 and user_id = $2`, [biz, U.owner]), { role: 'owner', staff_id: S.dani });
+  await assert.rejects(as(db, U.owner, `select public.set_member($1, $2, 'manager', $3)`, [biz, U.owner, S.dani]), /not allowed/);
+  await assert.rejects(as(db, U.owner, `select public.set_member($1, $2, 'provider', $3)`, [biz, T.prov, S.dani]), /already signs in as that team member/);
+});
+let briAppt;
+await t('an online booking with Brianna alerts Brianna: first name and initial, the service and the time, nothing about health', async () => {
+  const fri = nextDow(5, 9);
+  const s = await j(db, 'anon', `select public.booking_slots('simply-test', $1::uuid[], $2::uuid, $3::date, 1)`, [[V.exp], S.bri, fri]);
+  assert.equal(s.ok, true, JSON.stringify(s));
+  const r = await j(db, 'anon', `select public.booking_create('simply-test', $1::uuid[], $2::timestamptz, $3::jsonb, $4::uuid)`, [[V.exp], s.days[0].slots[0].at, client({ first_name: 'Jordan', last_name: 'avery', phone: '2255550777', email: 'jordan@example.com' }), S.bri]);
+  assert.equal(r.ok, true, JSON.stringify(r));
+  briAppt = (await one(db, U.owner, `select id from appointments where manage_token = $1`, [r.appointment.token])).id;
+  const n = (await as(db, T.prov, `select kind, title, body, appointment_id from notifications`)).rows;
+  assert.equal(n.length, 1, JSON.stringify(n));
+  assert.equal(n[0].kind, 'booked'); assert.equal(n[0].title, 'New online booking'); assert.equal(n[0].appointment_id, briAppt);
+  assert.match(n[0].body, /^Jordan A\. · Express Facial · (Mon|Tue|Wed|Thu|Fri|Sat|Sun) [A-Z][a-z]{2} \d{1,2}, \d{1,2}:\d\d (AM|PM)$/);
+  assert.ok(!/avery|555|@/i.test(n[0].body), 'last name, phone or email on the lock screen');
+  assert.equal((await one(db, U.owner, `select count(*)::int n from notifications`)).n, 0);   // the owner sees only her own alerts
+  assert.equal((await one(db, U.desk, `select count(*)::int n from notifications`)).n, 0);
+});
+await t('the desk checks Jordan in, then moves her: Brianna hears both; her own changes stay quiet; a cancellation is an alert', async () => {
+  await as(db, U.desk, `update appointments set status = 'checkedin' where id = $1`, [briAppt]);
+  await as(db, U.desk, `update appointments set starts_at = starts_at + interval '30 minutes', ends_at = ends_at + interval '30 minutes' where id = $1`, [briAppt]);
+  await as(db, T.prov, `update appointments set note = 'running 5 late', starts_at = starts_at + interval '15 minutes', ends_at = ends_at + interval '15 minutes' where id = $1`, [briAppt]);
+  await as(db, U.owner, `update appointments set status = 'cancelled' where id = $1`, [briAppt]);
+  const n = (await as(db, T.prov, `select kind, title, body from notifications order by created_at, kind`)).rows;
+  assert.deepEqual(n.map((x) => x.kind).sort(), ['arrived', 'booked', 'cancelled', 'moved']);
+  const here = n.find((x) => x.kind === 'arrived'); assert.equal(here.title, 'Jordan A. is here'); assert.match(here.body, /^Express Facial · \d{1,2}:\d\d (AM|PM)$/);
+  assert.match(n.find((x) => x.kind === 'moved').body, / · now /);
+});
+await t('a booking moved onto someone\'s book is news to them; alerts are marked seen per person', async () => {
+  const sat = nextDow(6, 9);
+  const at = (await one(db, 'postgres', `select (($1::date + time '13:00') at time zone 'America/Chicago') as at`, [sat])).at;
+  const cid = (await one(db, U.owner, `select id from clients where business_id = $1 and first_name = 'Jordan'`, [biz])).id;
+  const id = (await as(db, U.desk, `insert into appointments (business_id, client_id, staff_id, starts_at, ends_at, services) values ($1, $2, $3, $4, $4::timestamptz + interval '30 minutes', '[{"name":"Brow Wax"}]') returning id`, [biz, cid, S.dani, at])).rows[0].id;
+  assert.equal((await one(db, U.owner, `select count(*)::int n from notifications where appointment_id = $1`, [id])).n, 1);   // the owner is Danielle now
+  await as(db, U.owner, `update appointments set staff_id = $2 where id = $1`, [id, S.bri]);
+  assert.equal((await one(db, T.prov, `select count(*)::int n from notifications where appointment_id = $1 and kind = 'booked'`, [id])).n, 1);
+  await as(db, T.prov, `select public.notifications_seen($1)`, [biz]);
+  assert.equal((await one(db, T.prov, `select count(*)::int n from notifications where read_at is null`)).n, 0);
+  assert.equal((await one(db, U.owner, `select count(*)::int n from notifications where read_at is null`)).n, 1);
+  await assert.rejects(as(db, T.prov, `update notifications set title = 'x'`), /permission denied/);
+});
+await t('blocked time, history from an import and the long past make no alerts', async () => {
+  const before = (await one(db, 'postgres', `select count(*)::int n from notifications`)).n;
+  const sun = nextDow(0, 9);
+  const at = (await one(db, 'postgres', `select (($1::date + time '10:00') at time zone 'America/Chicago') as at`, [sun])).at;
+  await as(db, U.owner, `insert into appointments (business_id, staff_id, starts_at, ends_at) values ($1, $2, $3, $3::timestamptz + interval '1 hour')`, [biz, S.bri, at]);
+  const cid = (await one(db, U.owner, `select id from clients where business_id = $1 and first_name = 'Jordan'`, [biz])).id;
+  await as(db, U.owner, `insert into appointments (business_id, client_id, staff_id, starts_at, ends_at, source) values ($1, $2, $3, now() - interval '30 days', now() - interval '30 days' + interval '1 hour', 'import')`, [biz, cid, S.bri]);
+  await as(db, U.owner, `insert into appointments (business_id, client_id, staff_id, starts_at, ends_at) values ($1, $2, $3, now() - interval '3 days', now() - interval '3 days' + interval '1 hour')`, [biz, cid, S.bri]);
+  assert.equal((await one(db, 'postgres', `select count(*)::int n from notifications`)).n, before);
+});
+await t('phones that want alerts: only real push services, only your own, and the key is public', async () => {
+  const p256 = 'B' + 'A'.repeat(86); const auth = 'Q'.repeat(22);
+  await as(db, T.prov, `select public.save_push_subscription('https://web.push.apple.com/QGuQyavXutnMHDt', $1, $2, 'iPhone')`, [p256, auth]);
+  await as(db, T.prov, `select public.save_push_subscription('https://fcm.googleapis.com/fcm/send/abc:123', $1, $2, 'Android')`, [p256, auth]);
+  await assert.rejects(as(db, T.prov, `select public.save_push_subscription('https://evil.example.com/collect', $1, $2, 'x')`, [p256, auth]), /check constraint/);
+  await assert.rejects(as(db, T.prov, `select public.save_push_subscription('http://web.push.apple.com/x', $1, $2, 'x')`, [p256, auth]), /check constraint/);
+  await assert.rejects(as(db, 'anon', `select public.save_push_subscription('https://web.push.apple.com/y', $1, $2, 'x')`, [p256, auth]), /permission denied|sign in first/);
+  assert.equal((await one(db, T.prov, `select count(*)::int n from push_subscriptions`)).n, 2);
+  assert.equal((await one(db, U.owner, `select count(*)::int n from push_subscriptions`)).n, 0);
+  await as(db, T.prov, `select public.drop_push_subscription('https://fcm.googleapis.com/fcm/send/abc:123')`);
+  assert.equal((await one(db, T.prov, `select count(*)::int n from push_subscriptions`)).n, 1);
+  assert.equal(await j(db, T.prov, `select public.push_public_key()`), null);
+  await assert.rejects(as(db, T.prov, `select * from app_settings`), /permission denied/);
+  await db.exec(`insert into app_settings (key, value) values ('vapid_public', 'BPUBLIC'), ('vapid_private_jwk', '{"d":"secret"}')`);
+  assert.equal(await j(db, T.prov, `select public.push_public_key()`), 'BPUBLIC');
+  await assert.rejects(as(db, 'anon', `select public.push_public_key()`), /permission denied/);
+});
+await t('a test alert goes only to whoever asked for it, a few an hour', async () => {
+  for (let i = 0; i < 5; i++) await as(db, T.prov, `select public.send_test_alert($1)`, [biz]);
+  assert.equal((await one(db, T.prov, `select count(*)::int n from notifications where kind = 'test'`)).n, 5);
+  await assert.rejects(as(db, T.prov, `select public.send_test_alert($1)`, [biz]), /enough tests/);
+  await assert.rejects(as(db, U.other, `select public.send_test_alert($1)`, [biz]), /not allowed/);
+  assert.equal((await one(db, U.owner, `select count(*)::int n from notifications where kind = 'test'`)).n, 0);
+});
+await t('taking away a login: the worker loses the studio at once; managers cannot remove each other', async () => {
+  await assert.rejects(as(db, T.mgr, `select public.remove_member($1, $2)`, [biz, T.mgr]), /not allowed/);
+  await as(db, T.mgr, `select public.remove_member($1, $2)`, [biz, T.prov]);
+  assert.equal((await one(db, T.prov, `select count(*)::int n from appointments`)).n, 0);
+  assert.equal((await one(db, T.prov, `select count(*)::int n from notifications`)).n, 0);
+  const log = (await as(db, U.owner, `select action, entity from audit_log where entity in ('invite', 'member') order by at`)).rows.map((r) => `${r.action} ${r.entity}`);
+  assert.ok(log.includes('insert invite') && log.includes('insert member') && log.includes('delete member'), JSON.stringify(log));
+});
+await t('web push encryption gives exactly the message in RFC 8291\'s worked example, and a VAPID signature the key verifies', async () => {
+  const wp = await import('../functions/push/webpush.mjs');
+  const out = await wp.encryptForTest({
+    payload: 'When I grow up, I want to be a watermelon',
+    uaPublic: 'BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4', authSecret: 'BTBZMqHH6r4Tts7J_aSIgg',
+    asPrivate: 'yfWPiYE-n46HLnH0KqZOF1fJJU3MYrct3AELtAQ-oRw', asPublic: 'BP4z9KsN6nGRTbVYI_c7VJSPQTBtkgcy27mlmlMoZIIgDll6e3vCYLocInmYWAmS6TlzAC8wEqKK6PBru3jl7A8', salt: 'DGv6ra1nlYgDCS1FRnbzlw' });
+  assert.equal(wp.b64u(out), 'DGv6ra1nlYgDCS1FRnbzlwAAEABBBP4z9KsN6nGRTbVYI_c7VJSPQTBtkgcy27mlmlMoZIIgDll6e3vCYLocInmYWAmS6TlzAC8wEqKK6PBru3jl7A_yl95bQpu6cVPTpK4Mqgkf1CXztLVBSt2Ks3oZwbuwXPXLWyouBWLVWGNWQexSgSxsj_Qulcy4a-fN');
+  const keys = await wp.newVapidKeys();
+  const h = await wp.vapidAuthorization('https://web.push.apple.com/QGuQyavXutnMHDt', keys, 'mailto:ixv@nwluster.com');
+  const m = h.match(/^vapid t=([^.]+)\.([^.]+)\.([^,]+), k=(.+)$/); assert.ok(m, h); assert.equal(m[4], keys.publicKey);
+  const claims = JSON.parse(Buffer.from(m[2], 'base64url').toString()); assert.equal(claims.aud, 'https://web.push.apple.com'); assert.equal(claims.sub, 'mailto:ixv@nwluster.com');
+  assert.ok(claims.exp > Date.now() / 1000 && claims.exp <= Date.now() / 1000 + 24 * 3600);
+  const pub = await crypto.subtle.importKey('raw', Buffer.from(keys.publicKey, 'base64url'), { name: 'ECDSA', namedCurve: 'P-256' }, false, ['verify']);
+  assert.ok(await crypto.subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, pub, Buffer.from(m[3], 'base64url'), new TextEncoder().encode(`${m[1]}.${m[2]}`)));
+});
+await t('the push function makes its keys once, sends an alert once, encrypted so only that phone can read it, and forgets phones that left', async () => {
+  // two of Bri's phones: one subscribed, one whose subscription has ended; the "push services" below decrypt like a phone would
+  const subtle = crypto.subtle; const enc = new TextEncoder();
+  const device = await subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveBits']);
+  const devPub = new Uint8Array(await subtle.exportKey('raw', device.publicKey)); const devAuth = crypto.getRandomValues(new Uint8Array(16));
+  const b64 = (u) => Buffer.from(u).toString('base64url');
+  const hk = async (salt, ikm, info, n) => new Uint8Array(await subtle.deriveBits({ name: 'HKDF', hash: 'SHA-256', salt, info }, await subtle.importKey('raw', ikm, 'HKDF', false, ['deriveBits']), n * 8));
+  async function open(body) {   // RFC 8291 from the phone's side
+    const salt = body.subarray(0, 16); const idlen = body[20]; const asPub = body.subarray(21, 21 + idlen); const sealed = body.subarray(21 + idlen);
+    const shared = new Uint8Array(await subtle.deriveBits({ name: 'ECDH', public: await subtle.importKey('raw', asPub, { name: 'ECDH', namedCurve: 'P-256' }, false, []) }, device.privateKey, 256));
+    const ikm = await hk(devAuth, shared, Buffer.concat([enc.encode('WebPush: info\0'), devPub, asPub]), 32);
+    const key = await subtle.importKey('raw', await hk(salt, ikm, enc.encode('Content-Encoding: aes128gcm\0'), 16), 'AES-GCM', false, ['decrypt']);
+    const plain = new Uint8Array(await subtle.decrypt({ name: 'AES-GCM', iv: await hk(salt, ikm, enc.encode('Content-Encoding: nonce\0'), 12) }, key, sealed));
+    return JSON.parse(new TextDecoder().decode(plain.subarray(0, plain.lastIndexOf(2))));
+  }
+  const N = 'cccccccc-0000-4000-8000-000000000001', BRI = T.prov;
+  const db2 = { app_settings: [], notifications: [{ id: N, user_id: BRI, kind: 'booked', title: 'New online booking', body: 'Jordan A. · Express Facial · Fri Nov 13, 9:00 AM', appointment_id: briAppt, pushed_at: null, created_at: new Date().toISOString() }],
+    push_subscriptions: [{ endpoint: 'https://web.push.apple.com/QGuQyavXutnMHDt', user_id: BRI, p256dh: b64(devPub), auth: b64(devAuth) }, { endpoint: 'https://fcm.googleapis.com/fcm/send/gone:1', user_id: BRI, p256dh: b64(devPub), auth: b64(devAuth) }] };
+  const delivered = []; const realFetch = globalThis.fetch; let handler;
+  const qp = (u, k) => { const v = u.searchParams.get(k); return v && v.replace(/^(eq|gte|is)\./, ''); };
+  globalThis.fetch = async (url, init = {}) => {   // a tiny PostgREST and two push services
+    const u = new URL(url); const body = init.body;
+    if (u.hostname === 'web.push.apple.com') { delivered.push({ auth: init.headers.Authorization, enc: init.headers['Content-Encoding'], msg: await open(new Uint8Array(body)) }); return new Response('', { status: 201 }); }
+    if (u.hostname === 'fcm.googleapis.com') return new Response('', { status: 410 });
+    assert.equal(init.headers.Authorization, 'Bearer service-key');
+    const table = u.pathname.split('/').pop(); const rows = db2[table]; const m = init.method || 'GET';
+    const match = (r) => (!qp(u, 'id') || r.id === qp(u, 'id')) && (!qp(u, 'user_id') || r.user_id === qp(u, 'user_id')) && (!qp(u, 'endpoint') || r.endpoint === qp(u, 'endpoint'))
+      && (u.searchParams.get('pushed_at') !== 'is.null' || r.pushed_at === null) && (!u.searchParams.get('key') || ['vapid_public', 'vapid_private_jwk'].includes(r.key));
+    if (m === 'GET') return Response.json(rows.filter(match));
+    if (m === 'POST') { for (const r of JSON.parse(body)) if (!rows.some((x) => x.key === r.key)) rows.push(r); return new Response('', { status: 201 }); }
+    if (m === 'PATCH') { const hit = rows.filter(match); for (const r of hit) Object.assign(r, JSON.parse(body)); return Response.json(/representation/.test(init.headers.Prefer || '') ? hit : []); }
+    if (m === 'DELETE') { db2[table] = rows.filter((r) => !match(r)); return new Response(null, { status: 204 }); }
+  };
+  globalThis.Deno = { env: { get: (k) => ({ SUPABASE_URL: 'https://project.supabase.co', SUPABASE_SERVICE_ROLE_KEY: 'service-key' })[k] }, serve: (h) => { handler = h; } };
+  try {
+    await import('../functions/push/index.ts');
+    const call = async (b) => (await handler(new Request('https://project.supabase.co/functions/v1/push', { method: 'POST', body: JSON.stringify(b) }))).json();
+    const { publicKey } = await call({ init: true });
+    assert.equal(db2.app_settings.find((r) => r.key === 'vapid_public').value, publicKey);
+    assert.equal((await call({ init: true })).publicKey, publicKey);   // made once
+    const r = await call({ id: N });
+    assert.deepEqual(r.sent, ['201', '410']);
+    assert.equal(delivered.length, 1); assert.equal(delivered[0].enc, 'aes128gcm'); assert.ok(delivered[0].auth.endsWith(`k=${publicKey}`));
+    assert.deepEqual(delivered[0].msg, { title: 'New online booking', body: 'Jordan A. · Express Facial · Fri Nov 13, 9:00 AM', tag: briAppt, appt: briAppt, kind: 'booked' });
+    assert.deepEqual(db2.push_subscriptions.map((s) => s.endpoint), ['https://web.push.apple.com/QGuQyavXutnMHDt']);   // the ended one is gone
+    assert.equal(db2.notifications[0].push_result, '201 410');
+    assert.deepEqual(await call({ id: N }), { skipped: true });   // never twice
+    assert.equal(delivered.length, 1);
+    assert.equal((await handler(new Request('https://x/functions/v1/push', { method: 'POST', body: '{"id":"nope"}' }))).status, 400);
+  } finally { globalThis.fetch = realFetch; delete globalThis.Deno; }
 });
 
 console.log(fails ? `${fails} FAILED` : 'all passed'); process.exit(fails ? 1 : 0);

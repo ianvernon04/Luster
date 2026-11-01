@@ -7,7 +7,15 @@
   Cloud.handleAuthRedirect();   // a reset or confirmation link from email
   // "Sign in" on the website (?signin): open the studio's live business from the cloud
   try { if (new URLSearchParams(location.search).has('signin')) { history.replaceState(null, '', location.pathname); if (!isLive() && Cloud.available()) Actions['cloud-from-cloud'](); } } catch (e) {}
-  if (isLive()) Cloud.start();
+  // an invite to join a studio (?invite=…), or the email confirmation that follows one; a tapped alert (?appt=…)
+  let q = null; try { q = new URLSearchParams(location.search); } catch (e) {}
+  const invite = (q && q.get('invite')) || (/access_token/.test(location.hash) ? pendingInvite() : null);
+  const appt = q && q.get('appt');
+  if (q && (q.has('invite') || q.has('appt'))) { try { history.replaceState(null, '', location.pathname + location.hash); } catch (e) {} }
+  const started = isLive() ? Cloud.start() : null;
+  if (invite && /^[0-9a-f-]{36}$/i.test(invite)) Join.open(invite);
+  if (appt) Promise.resolve(started).then(() => openAlertAppt(appt));
+  if ('serviceWorker' in navigator) navigator.serviceWorker.addEventListener('message', (e) => { const d = e.data || {}; if (d.type === 'open-appt' && d.id) openAlertAppt(d.id); });
   // leaving the app (home button, app switcher, lock screen): write this device's copy now and push what's waiting,
   // rather than trusting a timer that iOS may never let run
   const flush = () => { saveNow().catch(() => {}); if (isLive() && Cloud.user) Cloud.sync().catch(() => {}); };

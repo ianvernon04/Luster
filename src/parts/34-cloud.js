@@ -34,8 +34,8 @@ const Cloud = {
     if (error) throw new Error(/confirm/i.test(error.message) ? 'Confirm your email first: open the link we sent you, then sign in here.' : /invalid/i.test(error.message) ? 'That email and password don’t match.' : error.message);
     this.user = data.user; return data.user;
   },
-  async signUp(email, password) {
-    const { data, error } = await this.sb().auth.signUp({ email: email.trim(), password, options: { emailRedirectTo: appBaseUrl() } });
+  async signUp(email, password, redirect) {
+    const { data, error } = await this.sb().auth.signUp({ email: email.trim(), password, options: { emailRedirectTo: redirect || appBaseUrl() } });
     if (error) throw new Error(/already/i.test(error.message) ? 'That email already has an account. Sign in instead.' : error.message);
     if (!data.session) return { needsConfirm: true };
     this.user = data.user; return { user: data.user };
@@ -70,7 +70,7 @@ const Cloud = {
       });
     });
   },
-  async signOut() { this.stop(); try { await this.sb().auth.signOut(); } catch (e) {} this.user = null; },
+  async signOut() { this.stop(); try { await Alerts.forget(); } catch (e) {} try { await this.sb().auth.signOut(); } catch (e) {} this.user = null; },   // this device stops getting their alerts
 
   /* ---------------------------------------------------------------- mapping */
   L() { return S.state.live; },
@@ -272,6 +272,10 @@ const Cloud = {
       await this.push();
       if (this.rowErrors.length) throw new Error(`Some records didn't save: ${this.rowErrors.slice(0, 2).join('; ')}`);
       L.lastSync = new Date().toISOString(); this.lastSyncAt = Date.now(); this.setStatus('ok');
+      if (this.roleChanged) {   // what this person may see changed: the menu now, the page once nothing is open on top of it
+        renderRail(); renderTabbar();
+        if (!S.ui.modal) { this.roleChanged = false; if (!navAllowed(S.ui.view)) App.go('calendar'); else App.render(); }
+      }
     } catch (e) {
       const offline = !navigator.onLine || /fetch|network|Failed to/i.test(e.message || '');
       this.setStatus(offline ? 'offline' : e.auth ? 'signedout' : 'error', e.message || String(e));
@@ -315,6 +319,35 @@ const Cloud = {
     L.lastPull = maxAt || new Date().toISOString();
     if (changed) { invalidateIndex(); this.repaint(); }
     for (const id of fresh.slice(0, 3)) { const a = apptById(id); if (!a || a.status === 'cancelled') continue; const c = clientById(a.clientId); toast(`New online booking: ${esc(fullName(c))}, ${fmtDate(a.date, 'dow')} ${fmtTime(a.start)} with ${esc((staffById(a.staffId) || { name: '' }).name.split(' ')[0])}`, 'good', { act: 'open-appt', attrs: `data-id="${a.id}"`, label: 'View' }); }
+    await this.pullMine(full, fresh);
+  },
+  // Who this person is here (role and calendar column, which an owner or manager can change any time), and their alerts.
+  async pullMine(full, toasted = []) {
+    const sb = this.sb(); const L = this.L(); const biz = L.businessId;
+    const me = await sb.from('members').select('role, staff_id').eq('business_id', biz).eq('user_id', this.user.id);
+    if (!me.error) {
+      const row = (me.data || [])[0];
+      if (!row) { if (!L.removed) { L.removed = true; toast(`Your login to ${esc(st().business.name)} was removed. Ask the owner if that's a mistake.`, 'bad'); } }
+      else {
+        const k = row.staff_id ? this.keyOf('staff', row.staff_id) : null; const staff = k && staffById(k) ? k : null;
+        if (L.role !== row.role || (L.myStaff || null) !== staff || L.removed) { L.role = row.role; L.myStaff = staff; L.removed = false; this.roleChanged = true; }
+      }
+    }
+    let q = sb.from('notifications').select('id, kind, title, body, appointment_id, created_at, read_at').eq('business_id', biz);
+    if (!full && L.alertsAt) q = q.gte('created_at', new Date(Date.parse(L.alertsAt) - 120000).toISOString());
+    const r = await q.order('created_at', { ascending: false }).limit(40);
+    if (r.error) return;   // an older database without alerts: nothing to show
+    const known = new Map((L.alerts || []).map((a) => [a.id, a])); const before = L.alertsAt; const show = []; const unread0 = Alerts.unread();
+    for (const n of r.data || []) {
+      const ex = known.get(n.id);
+      known.set(n.id, { id: n.id, kind: n.kind, title: n.title, body: n.body, appt: n.appointment_id, at: n.created_at, read: !!n.read_at || !!(ex && ex.read) });
+      if (!ex && before && n.created_at > before && !n.read_at && !toasted.includes(n.appointment_id)) show.push(known.get(n.id));
+      if (!L.alertsAt || n.created_at > L.alertsAt) L.alertsAt = n.created_at;
+    }
+    if (!L.alertsAt) L.alertsAt = new Date().toISOString();
+    L.alerts = [...known.values()].sort((a, b) => (a.at < b.at ? 1 : -1)).slice(0, 40);
+    for (const a of show.slice(0, 3)) toast(`<b>${esc(a.title)}</b> · ${esc(a.body)}`, a.kind === 'cancelled' ? 'bad' : 'good', a.appt ? { act: 'alert-go', attrs: `data-id="${a.appt}"`, label: 'View' } : undefined);
+    if (show.length || Alerts.unread() !== unread0) renderTopbar();   // the bell
   },
   merge(k, r) {
     const L = this.L(); const map = L.synced[k.kind]; const list = (k.all || k.list)();

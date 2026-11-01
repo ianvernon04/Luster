@@ -27,7 +27,7 @@ const eq = (a, b, what) => { if (a !== b) throw new Error(`${what}: got ${JSON.s
     await q.goto(base + '?utm_source=ig&utm_medium=social&utm_content=link_in_bio&fbclid=PAZXh0bgNhZW0CMTEAAabc', { waitUntil: 'load' });
     await q.waitForURL(base + 'welcome/?utm_source=ig&utm_medium=social&utm_content=link_in_bio');   // the utm tags ride along, the click id doesn't
     await q.goto(base + '?fbclid=IwAR0abc123', { waitUntil: 'load' }); await q.waitForURL(base + 'welcome/'); await c.close();
-    for (const link of ['?demo', '?signin', '?studio=simplyfacials', '?biz=hair&name=Test%20Salon&utm_source=ig']) {
+    for (const link of ['?demo', '?signin', '?studio=simplyfacials', '?biz=hair&name=Test%20Salon&utm_source=ig', '?invite=6f1c2e3a-0000-4000-8000-000000000001', '?appt=6f1c2e3a-0000-4000-8000-000000000002']) {
       const c2 = await browser.newContext(); const r = await c2.newPage(); r.on('pageerror', (e) => errors.push('[pageerror] ' + e.message));
       await r.goto(base + link, { waitUntil: 'load' }); await r.waitForSelector('#rail .nav-item', { state: 'attached', timeout: 15000 });
       eq(new URL(r.url()).pathname, '/luster/', link); await c2.close();

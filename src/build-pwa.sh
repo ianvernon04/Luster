@@ -18,12 +18,12 @@ BUILT=$(date -u +%Y-%m-%dT%H:%MZ)
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <script>
 // A first visit from a plain link (an Instagram bio, a typed address) sees what Luster is first. Setup and pitch links
-// (?biz=, ?studio=, ?demo, ?signin), sign-in links (#...), the installed app, and anyone who has opened the app here before
+// (?biz=, ?studio=, ?demo, ?signin), team invites (?invite=), tapped alerts (?appt=), sign-in links (#...), the installed app, and anyone who has opened the app here before
 // go straight in. The tags Instagram, Facebook and mail apps add to links (utm_..., fbclid, ...) are not app links: the utm_
 // tags and ref ride along to the website, which files them with a demo request; the rest are dropped.
 // (No dollar signs or backticks in here: this is an unquoted heredoc.)
 (function () { try {
-  var app = ' demo signin studio biz code token_hash type error error_code error_description access_token ', keep = [], site = true;
+  var app = ' demo signin studio biz invite appt code token_hash type error error_code error_description access_token ', keep = [], site = true;
   location.search.slice(1).split('&').forEach(function (kv) { if (!kv) return; var k = decodeURIComponent(kv.split('=')[0].replace(/\+/g, ' '));
     if (app.indexOf(' ' + k + ' ') >= 0) site = false; else if (k.indexOf('utm_') === 0 || k === 'ref') keep.push(kv); });
   if (!site || location.hash || (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches) || window.navigator.standalone || localStorage.getItem('luster.ws.index')) return;
@@ -87,6 +87,21 @@ self.addEventListener('fetch', (e) => {
     return;
   }
   e.respondWith(caches.match(req).then((hit) => hit || fetch(req).then((res) => { const copy = res.clone(); if (res.ok) caches.open(CACHE).then((c) => c.put(req, copy)); return res; })));
+});
+// Booking alerts: the push edge function sends {title, body, tag, appt}; tapping one opens that appointment.
+self.addEventListener('push', (e) => {
+  let d = {}; try { d = e.data ? e.data.json() : {}; } catch (x) { d = { body: e.data ? e.data.text() : '' }; }
+  e.waitUntil(self.registration.showNotification(d.title || 'Luster', { body: d.body || '', tag: d.tag || undefined, renotify: !!d.tag, icon: 'icon-192.png', badge: 'icon-192.png', data: { appt: d.appt || null } }));
+});
+self.addEventListener('notificationclick', (e) => {
+  e.notification.close();
+  const appt = (e.notification.data || {}).appt;
+  const url = new URL(appt ? './?appt=' + appt : './', self.registration.scope).href;
+  e.waitUntil(self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((wins) => {
+    const w = wins.find((x) => x.url.indexOf(self.registration.scope) === 0);
+    if (w) { if (appt) w.postMessage({ type: 'open-appt', id: appt }); return w.focus(); }
+    return self.clients.openWindow(url);
+  }));
 });
 SW
 echo "built $OUT/index.html ($(wc -c < "$OUT/index.html") bytes) — build $HASH"

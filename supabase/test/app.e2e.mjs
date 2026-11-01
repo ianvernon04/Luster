@@ -373,6 +373,106 @@ await t('forgot password: the emailed link opens the app, a new password is set,
   await p.goto(mail.link); await until(async () => /link has expired/.test(await p.textContent('#toasts')), 4000, 'used link accepted');
 });
 
+// ----------------------------------------------------------------- team logins and booking alerts
+let invToken, worker, workerKey, workerAppt; const workerEmail = 'bri.worker@example.com';
+const sqlOne = async (who, sql, params) => (await as(db, who, sql, params)).rows[0];
+await t('the owner invites a provider from Settings → Team, and gets an invite link to text or email', async () => {
+  await pad.evaluate(() => window.Luster.go('settings')); await pad.click('[data-act="settings-tab"][data-id="staff"]');
+  await pad.waitForSelector('text=Who signs in');
+  await until(async () => /ixv@nwluster\.com/.test(await pad.textContent('#content')), 6000, 'the owner listed');
+  workerKey = await pad.evaluate(() => window.Luster.state.staff.filter((s) => s.bookable)[1].id);
+  await pad.click(`[data-act="invite-open"][data-staff="${workerKey}"]`); await pad.waitForSelector('#inv-email');
+  ok((await pad.inputValue('#inv-staff')) === workerKey, 'calendar column not picked');
+  ok(!(await pad.$$eval('#inv-role option', (o) => o.map((x) => x.value))).includes('owner'), 'owner offered as a role');
+  await pad.fill('#inv-email', 'not an email'); await pad.click('[data-act="invite-create"]'); await pad.waitForSelector('#modal-root .alert.bad');
+  await pad.fill('#inv-email', workerEmail); await pad.click('[data-act="invite-create"]'); await pad.waitForSelector('#inv-text');
+  const text = await pad.inputValue('#inv-text'); const m = text.match(/\?invite=([0-9a-f-]{36})/);
+  ok(m && text.includes(workerEmail) && /14 days/.test(text), text); invToken = m[1];
+  await pad.click('#modal-root [data-act="close-modal"]');
+  await until(async () => /Invited/.test(await pad.textContent('#content')) && new RegExp(workerEmail).test(await pad.textContent('#content')), 6000, 'invite listed');
+  await pad.screenshot({ path: `${shots}/t1-team-invite.png` });
+});
+await t('she opens the link on her phone, picks a password, and lands in the studio as a provider on her own column', async () => {
+  const { p } = await ctx(phone); worker = p;
+  await p.goto(`${base}?invite=${invToken}`); await p.waitForSelector('#join-pass');
+  const intro = await p.textContent('#modal-root'); ok(/Join Luster Test Studio/.test(intro) && /provider/.test(intro), intro);
+  await p.fill('#join-pass', 'short'); await p.click('[data-act="join-submit"]'); await p.waitForSelector('#modal-root .alert.bad');
+  await p.fill('#join-pass', 'worker-horse-battery'); await p.click('[data-act="join-submit"]');
+  await p.waitForSelector('text=Get a buzz when someone books you'); await p.click('#modal-root .modal-foot [data-act="close-modal"]');
+  await until(() => p.evaluate(() => { const L = window.Luster.state.live; return L && L.role === 'provider' && L.myStaff; }), 8000, 'role and column on the phone');
+  ok((await p.evaluate(() => window.Luster.state.live.myStaff)) === workerKey, 'wrong column');
+  ok(await p.isVisible('#topbar .biz-line') && /Luster Test Studio/.test(await p.textContent('#topbar .biz-line')), 'the studio name is missing from the phone header');
+  ok((await p.evaluate(() => location.search)) === '?signin', 'Add to Home Screen would not open sign-in');
+  const m = await sqlOne('postgres', `select m.role from members m join auth.users u on u.id = m.user_id where u.email = $1`, [workerEmail]); ok(m && m.role === 'provider', JSON.stringify(m));
+  await p.screenshot({ path: `${shots}/t2-worker-joined.png` });
+});
+await t('a provider sees the calendar and every client, her own sales, and no prices, team, memberships or settings', async () => {
+  const navOf = () => worker.evaluate(() => [...document.querySelectorAll('#rail .nav-item span')].map((x) => x.textContent));
+  await until(async () => (await navOf()).includes('Your sales'), 6000, 'her sales in the menu').catch(async (e) => { throw new Error(`${e.message}: ${(await navOf()).join(', ')}`); });
+  const nav = await navOf(); ok(!nav.includes('Memberships') && !nav.includes('Reports') && nav.includes('Calendar') && nav.includes('Clients'), nav.join(', '));
+  await worker.evaluate(() => window.Luster.go('settings'));
+  ok(JSON.stringify(await worker.$$eval('.settings-nav button', (b) => b.map((x) => x.textContent))) === '["You"]', 'settings tabs');
+  await until(async () => /can't show alerts/.test(await worker.textContent('#content')), 4000, 'alert status for this browser');
+  const you = await worker.textContent('#content'); ok(you.includes(workerEmail) && /Provider/.test(you), you.slice(0, 300));
+  await worker.screenshot({ path: `${shots}/t2b-worker-you.png` });
+  await worker.evaluate(() => window.Luster.go('memberships')); ok((await worker.evaluate(() => window.Luster.ui.view)) === 'calendar', 'memberships opened');
+  await worker.evaluate(() => window.Luster.go('reports')); ok(/Your sales/.test(await worker.textContent('#topbar h1')), 'sales title');
+  ok(!/utilization/.test(await worker.textContent('#content')), 'the team card is showing in her sales');
+  await worker.evaluate(() => window.Luster.go('calendar'));
+  ok(/are yours/.test(await worker.evaluate(() => daySummary(todayStr()))), 'calendar summary shows studio money');
+});
+await t('a booking with her becomes an alert on her phone: the bell counts it and it opens the appointment', async () => {
+  const ownerId = srv.users.get('ixv@nwluster.com').id;
+  const biz = (await sqlOne('postgres', `select id from businesses where slug = 'luster-test'`)).id;
+  const staffId = (await sqlOne('postgres', `select id from staff where business_id = $1 and key = $2`, [biz, workerKey])).id;
+  const svc = await sqlOne('postgres', `select s.id, s.key, s.name, s.duration_min, s.price_cents from services s join staff_services x on x.service_id = s.id where s.business_id = $1 and x.staff_id = $2 order by s.sort limit 1`, [biz, staffId]);
+  const cid = (await sqlOne(ownerId, `insert into clients (business_id, first_name, last_name, phone) values ($1, 'Jordan', 'Avery', '2255550188') returning id`, [biz])).id;
+  const at = (await sqlOne('postgres', `select (((now() at time zone 'America/Chicago')::date + 6) + time '07:00') at time zone 'America/Chicago' as at`)).at;
+  workerAppt = (await sqlOne(ownerId, `insert into appointments (business_id, client_id, staff_id, starts_at, ends_at, services) values ($1, $2, $3, $4, $4::timestamptz + make_interval(mins => $5::int), $6::jsonb) returning id`,
+    [biz, cid, staffId, at, svc.duration_min, JSON.stringify([{ service_id: svc.id, key: svc.key, name: svc.name, duration_min: svc.duration_min, price_cents: svc.price_cents }])])).id;
+  await worker.evaluate(() => Cloud.sync());
+  await until(() => worker.evaluate(() => (window.Luster.state.live.alerts || []).some((a) => a.kind === 'booked' && /^Jordan A\. · /.test(a.body))), 8000, 'the alert on her phone');
+  await until(async () => (await worker.textContent('.bell-dot').catch(() => '')) === '1', 4000, 'the bell count');
+  await worker.click('[data-act="alerts-open"]'); await worker.waitForSelector('#modal-root [data-act="alert-go"]');
+  ok(/New booking/.test(await worker.textContent('#modal-root')), await worker.textContent('#modal-root'));
+  await worker.screenshot({ path: `${shots}/t3-worker-alerts.png` });
+  await worker.click('#modal-root [data-act="alert-go"]');
+  await until(async () => /Jordan Avery/.test(await worker.textContent('#drawer')), 6000, 'the appointment opened');
+  await until(async () => (await sqlOne('postgres', `select count(*)::int n from notifications n join auth.users u on u.id = n.user_id where u.email = $1 and n.read_at is null`, [workerEmail])).n === 0, 6000, 'marked seen in the cloud');
+  ok(!(await worker.$('.bell-dot')), 'the bell still counts');
+  const owners = (await sqlOne('postgres', `select count(*)::int n from notifications where user_id = $1`, [ownerId])).n; ok(owners === 0, 'the owner was alerted about someone else\'s booking');
+});
+await t('tapping a phone alert (a link with ?appt=) opens that appointment, even from a cold start', async () => {
+  await worker.goto(`${base}?appt=${workerAppt}`); await worker.waitForSelector('#rail .nav-item', { state: 'attached' });
+  await until(async () => /Jordan Avery/.test(await worker.textContent('#drawer')), 8000, 'the appointment opened');
+  ok(!/appt=/.test(await worker.evaluate(() => location.href)), 'the alert link stayed in the address bar');
+});
+await t('the owner makes her front desk, then takes her login away: her phone follows along', async () => {
+  const uid = srv.users.get(workerEmail).id;
+  await pad.evaluate(() => Team.load(true)); await until(async () => !!(await pad.$(`[data-act="member-edit"][data-id="${uid}"]`)), 6000, 'her login on the team card');
+  ok(/Signs in as bri\.worker@example\.com/.test(await pad.textContent('#content')), 'not shown on her team card');
+  await pad.click(`[data-act="member-edit"][data-id="${uid}"]`); await pad.waitForSelector('#mem-role');
+  await pad.selectOption('#mem-role', 'front_desk'); await pad.click('[data-act="member-save"]');
+  await until(async () => (await sqlOne('postgres', `select role from members where user_id = $1`, [uid])).role === 'front_desk', 6000, 'role changed in the cloud');
+  await worker.evaluate(() => Cloud.sync());
+  await until(() => worker.evaluate(() => window.Luster.state.live.role === 'front_desk'), 6000, 'role on her phone');
+  const nav = await worker.evaluate(() => [...document.querySelectorAll('#rail .nav-item span')].map((x) => x.textContent)); ok(!nav.includes('Your sales'), nav.join(', '));
+  await pad.click(`[data-act="member-edit"][data-id="${uid}"]`); await pad.waitForSelector('[data-act="member-remove"]'); await pad.click('[data-act="member-remove"]'); await pad.click('[data-act="confirm-ok"]');
+  await until(async () => !(await sqlOne('postgres', `select 1 as x from members where user_id = $1`, [uid])), 6000, 'login removed in the cloud');
+  await worker.evaluate(() => Cloud.sync());
+  await until(async () => /was removed/.test(await worker.textContent('#toasts')), 6000, 'she is told');
+});
+await t('a cancelled invite link stops working', async () => {
+  await pad.evaluate(() => Team.load(true)); await pad.click('[data-act="invite-open"]:not([data-staff])'); await pad.waitForSelector('#inv-email');
+  await pad.fill('#inv-email', 'desk.temp@example.com'); await pad.selectOption('#inv-role', 'front_desk'); await pad.click('[data-act="invite-create"]'); await pad.waitForSelector('#inv-text');
+  const tok = (await pad.inputValue('#inv-text')).match(/\?invite=([0-9a-f-]{36})/)[1]; await pad.click('#modal-root [data-act="close-modal"]');
+  await until(async () => !!(await pad.$('[data-act="invite-cancel"]')), 6000, 'cancel button');
+  await pad.click('[data-act="invite-cancel"]'); await pad.click('[data-act="confirm-ok"]');
+  await until(async () => (await sqlOne('postgres', `select revoked_at from invites where token = $1`, [tok])).revoked_at, 6000, 'revoked in the cloud');
+  const { p } = await ctx(phone); await p.goto(`${base}?invite=${tok}`);
+  await until(async () => /cancelled/.test(await p.textContent('#modal-root')), 6000, 'told the link is dead');
+});
+
 await browser.close(); await srv.close();
 const unexpected = errors.filter((e) => !/diag test/.test(e));
 if (unexpected.length) { console.log('page errors:\n ' + [...new Set(unexpected)].join('\n ')); fails++; }
